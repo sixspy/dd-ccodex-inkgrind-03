@@ -12,6 +12,7 @@ from backend.auth_session import require_user
 from backend.cut_stubs.fineness_block_release import FinenessGateError, assert_fineness_before_release
 from backend.cut_stubs.release_dual_stamp import DualStampError, assert_dual_stamp_on_release
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError
+from backend.feed_service import board_weight_accounting, draft_dict, formal_feed_dict
 from backend.sqlite_boot import (
     BOARD_COLUMNS,
     Database,
@@ -48,6 +49,11 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "SELECT * FROM feed_registrations WHERE lot_id=? ORDER BY id DESC LIMIT 5",
         (lot_id,),
     )
+    draft_rows = fetch_all(
+        conn,
+        "SELECT * FROM feed_drafts WHERE lot_id=? ORDER BY id DESC LIMIT 10",
+        (lot_id,),
+    )
     visc = fetch_all(
         conn,
         "SELECT * FROM viscosity_readings WHERE lot_id=? ORDER BY id DESC LIMIT 3",
@@ -74,7 +80,11 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "notes": lot["notes"],
         "swatch": sw,
         "dispatch": disp,
-        "recent_feeds": feeds,
+        # 正式湿重分录：只有 feed_registrations 里的行才是「已入账」
+        "recent_feeds": [formal_feed_dict(f) for f in feeds],
+        # 乙径影子草稿袋：未对中草稿带「未对中」字样，绝不抄进最近投料
+        "draft_feeds": [draft_dict(d) for d in draft_rows],
+        "weight_accounting": board_weight_accounting(conn, lot_id),
         "recent_viscosity": visc,
         "created_at": lot["created_at"],
         "updated_at": lot["updated_at"],

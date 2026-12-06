@@ -20,6 +20,18 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 SESSION_HOURS = 12
 
+SHIFT_LABELS: dict[str, str] = {"night": "夜班", "day": "白班"}
+
+
+def shift_label(shift: str | None) -> str:
+    """班次代码 → 印章字样（缺省按夜班，兼容旧种子）。"""
+    return SHIFT_LABELS.get(shift or "night", "夜班")
+
+
+def shift_stamp_for_user(user: dict[str, Any]) -> str:
+    """当前会话用户所持班次印章。白班令牌不得补记夜班湿重。"""
+    return shift_label(user.get("shift"))
+
 
 class LoginBody(BaseModel):
     username: str = Field(min_length=2, max_length=32)
@@ -55,7 +67,7 @@ def resolve_user(db: Database, authorization: str | None) -> dict[str, Any]:
     row = fetch_one(
         db.conn,
         """
-        SELECT u.id,u.username,u.display_name,u.role,s.expires_at
+        SELECT u.id,u.username,u.display_name,u.role,u.shift,s.expires_at
         FROM sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token=?
         """,
@@ -79,7 +91,7 @@ def require_user(
 def login(body: LoginBody, db: Database = Depends(get_database)) -> dict[str, Any]:
     user = fetch_one(
         db.conn,
-        "SELECT id,username,display_name,role,password_hash FROM users WHERE username=?",
+        "SELECT id,username,display_name,role,password_hash,shift FROM users WHERE username=?",
         (body.username,),
     )
     if not user or user["password_hash"] != password_digest(body.password):
@@ -92,6 +104,8 @@ def login(body: LoginBody, db: Database = Depends(get_database)) -> dict[str, An
             "username": user["username"],
             "display_name": user["display_name"],
             "role": user["role"],
+            "shift": user.get("shift") or "night",
+            "shift_label": shift_label(user.get("shift")),
         },
     }
 
@@ -116,6 +130,8 @@ def me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         "username": user["username"],
         "display_name": user["display_name"],
         "role": user["role"],
+        "shift": user.get("shift") or "night",
+        "shift_label": shift_label(user.get("shift")),
     }
 
 

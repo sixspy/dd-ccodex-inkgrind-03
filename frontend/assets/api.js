@@ -79,11 +79,38 @@
     kettles() {
       return request("/api/kettles");
     },
+    kettleDetail(kettleNo) {
+      return request("/api/kettles/" + kettleNo);
+    },
+    alignKettle(kettleNo, payload) {
+      return request("/api/kettles/" + kettleNo + "/align", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
     feed(kettleNo, payload) {
       return request("/api/kettles/" + kettleNo + "/feed", {
         method: "POST",
         body: JSON.stringify(payload),
       });
+    },
+    feedDraft(kettleNo, payload) {
+      return request("/api/kettles/" + kettleNo + "/feed-drafts", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    feedDrafts(params) {
+      const q = params
+        ? "?" + Object.keys(params)
+            .filter((k) => params[k] !== undefined && params[k] !== null && params[k] !== "")
+            .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(params[k]))
+            .join("&")
+        : "";
+      return request("/api/feed-drafts" + q);
+    },
+    promoteDraft(draftId) {
+      return request("/api/feed-drafts/" + draftId + "/promote", { method: "POST", body: "{}" });
     },
     compareSwatch(payload) {
       return request("/api/lab/swatch", { method: "POST", body: JSON.stringify(payload) });

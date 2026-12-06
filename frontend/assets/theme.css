@@ -426,3 +426,63 @@ a {
     max-height: 45vh;
   }
 }
+
+/* inkgrind-03：对中闸 / 影子草稿袋 / 湿重横线格 */
+.weight-cell {
+  margin: 0.6rem 0;
+  padding: 0.55rem 0.7rem;
+  border: 1px dashed var(--ink-border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.weight-cell.locked {
+  border-color: var(--ink-amber);
+  background: rgba(232, 168, 73, 0.08);
+}
+
+.weight-cell-label {
+  font-size: 0.68rem;
+  color: var(--ink-muted);
+}
+
+.weight-cell-value {
+  font-size: 1.25rem;
+  letter-spacing: 0.08em;
+  color: var(--ink-amber);
+}
+
+.weight-cell.locked .weight-cell-value {
+  color: var(--ink-muted);
+}
+
+.receipt-box,
+.feed-box,
+.draft-bag,
+.formal-feed-list {
+  margin-top: 0.7rem;
+  padding-top: 0.6rem;
+  border-top: 1px dashed var(--ink-border);
+}
+
+.receipt-box h4,
+.feed-box h4,
+.draft-bag h4,
+.formal-feed-list h4 {
+  margin: 0 0 0.45rem;
+  font-size: 0.78rem;
+  color: var(--ink-amber);
+}
+
+.draft-bag .table-mini td {
+  vertical-align: middle;
+}
+
+.error-banner.ok-banner {
+  color: var(--ink-success, #7ee2a8);
+  border-color: var(--ink-success, #7ee2a8);
+  background: rgba(126, 226, 168, 0.08);
+}

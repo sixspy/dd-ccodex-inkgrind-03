@@ -92,13 +92,37 @@ const LotDrawer = {
         <button class="btn" :disabled="busy" style="margin-left:6px" @click="$emit('stamp')">落双戳</button>
         <button class="btn" :disabled="busy" style="margin-left:6px" @click="$emit('refresh')">刷新</button>
       </div>
+      <div class="drawer-section">
+        <h3>湿重入账口径</h3>
+        <div class="tag-row">
+          <span class="tag" :class="(lot.weight_accounting && lot.weight_accounting.status === '已入账') ? 'ok' : 'warn'">
+            湿重{{ lot.weight_accounting ? lot.weight_accounting.status : '未登记' }}
+          </span>
+          <span class="tag">正式 {{ lot.weight_accounting ? lot.weight_accounting.formal_wet_g : 0 }} g</span>
+          <span class="tag warn">草稿 {{ lot.weight_accounting ? lot.weight_accounting.draft_wet_g : 0 }} g</span>
+        </div>
+        <p class="lot-meta">未对中草稿只在影子草稿袋中带「未对中」字样，不抄入下面的最近正式投料。</p>
+      </div>
+      <div class="drawer-section" v-if="lot.draft_feeds && lot.draft_feeds.length">
+        <h3>影子草稿袋（未对中）</h3>
+        <table class="table-mini">
+          <tr v-for="d in lot.draft_feeds" :key="'d' + d.id">
+            <td>
+              <span class="tag" :class="d.alignment_state === '已升正' ? 'ok' : 'warn'">{{ d.alignment_state }}</span>
+            </td>
+            <td>{{ d.wet_label }}</td>
+            <td class="lot-meta">{{ d.shift_stamp }}</td>
+          </tr>
+        </table>
+      </div>
       <div class="drawer-section" v-if="lot.recent_feeds && lot.recent_feeds.length">
-        <h3>最近投料</h3>
+        <h3>最近正式投料</h3>
         <table class="table-mini">
           <tr v-for="f in lot.recent_feeds" :key="f.id">
             <td>{{ f.channel }} 路</td>
             <td>{{ f.wet_weight_g }}g</td>
-            <td>{{ f.solvent_reduction_g }}g 溶剂</td>
+            <td class="lot-meta">{{ f.shift_stamp || '夜班' }}</td>
+            <td><span class="tag ok">{{ f.account_status || '已入账' }}</span></td>
           </tr>
         </table>
       </div>
@@ -140,6 +164,11 @@ const MotionCard = {
         <span class="tag" :class="columnAccent(card.board_column)">{{ card.board_column }}</span>
         <span v-if="card.trial_batch" class="tag trial">试磨</span>
         <span v-if="card.formula_locked" class="tag ok">已锁配方</span>
+        <span
+          v-if="card.weight_accounting"
+          class="tag"
+          :class="card.weight_accounting.status === '已入账' ? 'ok' : 'warn'"
+        >湿重{{ card.weight_accounting.status }}</span>
       </div>
       <div class="card-actions" @click.stop>
         <button class="btn primary" @click="$emit('advance')">移入下一栏</button>
@@ -273,6 +302,18 @@ createApp({
       }
     }
 
+    // 切回看板页时重拉，确保分散釜页的草稿/升正/对中状态及时反映到入账标签
+    async function switchTab(next) {
+      tab.value = next;
+      if (next === "board") {
+        try {
+          await refreshBoard();
+        } catch (e) {
+          /* 刷新失败保留现有看板数据 */
+        }
+      }
+    }
+
     async function selectLot(id) {
       selectedId.value = id;
       selectedLot.value = await InkApi.lot(id);
@@ -371,6 +412,7 @@ createApp({
       doLogin,
       logout,
       refreshBoard,
+      switchTab,
       selectLot,
       advanceLot,
       saveFineness,
@@ -397,7 +439,7 @@ createApp({
         </div>
       </header>
       <nav class="tab-nav">
-        <button class="tab-btn" :class="{ active: tab === 'board' }" @click="tab='board'">研磨看板</button>
+        <button class="tab-btn" :class="{ active: tab === 'board' }" @click="switchTab('board')">研磨看板</button>
         <button class="tab-btn" :class="{ active: tab === 'kettle' }" @click="tab='kettle'">分散釜</button>
         <button class="tab-btn" :class="{ active: tab === 'lab' }" @click="tab='lab'">色样实验室</button>
         <button class="tab-btn" :class="{ active: tab === 'dispatch' }" @click="tab='dispatch'">调度队列</button>

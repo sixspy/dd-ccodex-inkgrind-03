@@ -4,7 +4,15 @@
       "username": "mixer01",
       "password": "mixer01",
       "display_name": "研磨员一号",
-      "role": "operator"
+      "role": "operator",
+      "shift": "night"
+    },
+    {
+      "username": "day01",
+      "password": "day01",
+      "display_name": "白班研磨员",
+      "role": "operator",
+      "shift": "day"
     }
   ],
   "kettles": [
@@ -12,6 +20,8 @@
       "kettle_no": 1,
       "label": "分散釜甲",
       "aligned": true,
+      "pin_seated": true,
+      "eccentricity_mm": 0.1,
       "solvent_valve_ok": true,
       "wash_complete": true,
       "last_wash_hue": "琥珀金"
@@ -20,12 +30,16 @@
       "kettle_no": 2,
       "label": "分散釜乙",
       "aligned": true,
+      "pin_seated": true,
+      "eccentricity_mm": 0.2,
       "wash_complete": true
     },
     {
       "kettle_no": 3,
       "label": "试磨釜丙",
       "aligned": false,
+      "pin_seated": false,
+      "eccentricity_mm": 1.6,
       "wash_complete": false,
       "last_wash_hue": "紫罗兰"
     }

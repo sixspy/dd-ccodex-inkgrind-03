@@ -1,18 +1,28 @@
-"""分散釜投料与占用。"""
+"""分散釜投料与占用（inkgrind-03：对中闸与湿重写口）。
+
+湿重写径有两条且严格分离，业务事务在 :mod:`backend.feed_service`：
+- 甲径 ``POST /api/kettles/{no}/feed``：未对中即 422，正式湿重行零增；
+- 乙径 ``POST /api/kettles/{no}/feed-drafts`` + ``POST /api/feed-drafts/{id}/promote``：
+  未对中湿重进影子草稿袋，对中有效且班次匹配后原子升正。
+
+``POST /api/kettles/{no}/align`` 是对中回执（灯/销钉/偏心量）的唯一结构化写口；
+清洗完成与粘度读数均不写这里。
+"""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from backend import feed_service as fs
 from backend.auth_session import require_user
-from backend.cut_stubs.dual_feed_race import DualFeedRaceError, assert_single_channel_feed
-from backend.cut_stubs.dual_grind_kettle_claim import KettleClaimError, assert_kettle_not_double_claimed
-from backend.cut_stubs.feed_solvent_same_pen import SamePenAlignError, assert_wet_and_solvent_same_pen
-from backend.cut_stubs.kettle_align_feed import KettleAlignError, assert_kettle_aligned_for_feed
+from backend.cut_stubs.dual_feed_race import DualFeedRaceError
+from backend.cut_stubs.dual_grind_kettle_claim import KettleClaimError
+from backend.cut_stubs.feed_solvent_same_pen import SamePenAlignError
+from backend.cut_stubs.kettle_align_feed import KettleAlignError
 from backend.cut_stubs.solvent_valve_grind_timer import SolventValveTimerError, assert_valve_before_grind_timer
 from backend.sqlite_boot import Database, fetch_all, fetch_one, get_database
 
@@ -23,20 +33,15 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def kettle_dict(row: dict[str, Any] | None) -> dict[str, Any]:
-    if not row:
-        return {}
-    return {
-        "kettle_no": row["kettle_no"],
-        "label": row["label"],
-        "aligned": bool(row["aligned"]),
-        "occupied_lot_id": row["occupied_lot_id"],
-        "channel_a_open": bool(row["channel_a_open"]),
-        "channel_b_open": bool(row["channel_b_open"]),
-        "solvent_valve_ok": bool(row["solvent_valve_ok"]),
-        "last_wash_hue": row["last_wash_hue"],
-        "wash_complete": bool(row["wash_complete"]),
-    }
+# 兼容旧引用：kettle_dict 统一由 feed_service 提供（含 pin/ecc/receipt 字段）。
+kettle_dict = fs.kettle_dict
+
+
+_GATE_ERRORS = (KettleAlignError, DualFeedRaceError, SamePenAlignError, KettleClaimError)
+
+
+def _raise_gate(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=422, detail=str(exc))
 
 
 @router.get("/api/kettles")
@@ -45,7 +50,25 @@ def list_kettles(
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
     rows = fetch_all(db.conn, "SELECT * FROM kettle_units ORDER BY kettle_no")
-    return {"kettles": [kettle_dict(r) for r in rows]}
+    kettles = []
+    for row in rows:
+        item = kettle_dict(row)
+        wet = fetch_one(
+            db.conn,
+            "SELECT COALESCE(SUM(wet_weight_g),0) AS wet, COUNT(*) AS c "
+            "FROM feed_registrations WHERE kettle_no=?",
+            (row["kettle_no"],),
+        )
+        drafts = fetch_one(
+            db.conn,
+            "SELECT COUNT(*) AS c FROM feed_drafts WHERE kettle_no=? AND alignment_state='未对中'",
+            (row["kettle_no"],),
+        )
+        item["formal_wet_g"] = round(float(wet["wet"]) if wet else 0.0, 3)
+        item["formal_feed_count"] = int(wet["c"]) if wet else 0
+        item["draft_pending_count"] = int(drafts["c"]) if drafts else 0
+        kettles.append(item)
+    return {"kettles": kettles}
 
 
 @router.get("/api/kettles/{kettle_no}")
@@ -62,7 +85,13 @@ def get_kettle(
         "SELECT * FROM feed_registrations WHERE kettle_no=? ORDER BY id DESC LIMIT 10",
         (kettle_no,),
     )
-    return {"kettle": kettle_dict(row), "recent_feeds": feeds}
+    drafts = fs.list_feed_drafts(db, kettle_no=kettle_no)[:20]
+    return {
+        "kettle": kettle_dict(row),
+        "recent_feeds": [fs.formal_feed_dict(f) for f in feeds],
+        "draft_bag": drafts,
+        "latest_receipt": fs.get_latest_receipt(db.conn, kettle_no),
+    }
 
 
 class FeedBody(BaseModel):
@@ -73,6 +102,10 @@ class FeedBody(BaseModel):
     same_pen_aligned: bool = True
 
 
+class DraftBody(FeedBody):
+    note: str = ""
+
+
 @router.post("/api/kettles/{kettle_no}/feed")
 def register_feed(
     kettle_no: int,
@@ -80,54 +113,63 @@ def register_feed(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    kettle = fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,))
-    if not kettle:
-        raise HTTPException(status_code=404, detail="釜不存在")
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
     try:
-        assert_kettle_aligned_for_feed(kettle)
-        assert_single_channel_feed(kettle, body.channel)
-        assert_wet_and_solvent_same_pen(
-            body.wet_weight_g, body.solvent_reduction_g, body.same_pen_aligned
-        )
-        assert_kettle_not_double_claimed(kettle, body.lot_id)
-    except (KettleAlignError, DualFeedRaceError, SamePenAlignError, KettleClaimError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    ch = body.channel.upper()
-    ch_field = "channel_a_open" if ch == "A" else "channel_b_open"
-    now = _now()
-    db.conn.execute(
-        """
-        INSERT INTO feed_registrations(
-            kettle_no,lot_id,channel,wet_weight_g,solvent_reduction_g,recorded_at,same_pen_aligned
-        ) VALUES(?,?,?,?,?,?,?)
-        """,
-        (
-            kettle_no,
-            body.lot_id,
-            ch,
-            body.wet_weight_g,
-            body.solvent_reduction_g,
-            now,
-            1 if body.same_pen_aligned else 0,
-        ),
-    )
-    db.conn.execute(
-        f"UPDATE kettle_units SET {ch_field}=0, occupied_lot_id=? WHERE kettle_no=?",
-        (body.lot_id, kettle_no),
-    )
-    db.conn.execute(
-        "UPDATE ink_lots SET kettle_no=?, updated_at=? WHERE id=?",
-        (kettle_no, now, body.lot_id),
-    )
-    db.conn.commit()
-    return {"status": "recorded", "kettle": kettle_dict(fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,)))}
+        return fs.register_formal_feed(db, kettle_no, body, user)
+    except fs.FeedNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except _GATE_ERRORS as exc:
+        raise _raise_gate(exc) from exc
+
+
+@router.post("/api/kettles/{kettle_no}/feed-drafts", status_code=201)
+def create_feed_draft(
+    kettle_no: int,
+    body: DraftBody,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    try:
+        return fs.create_feed_draft(db, kettle_no, body, user)
+    except fs.FeedNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SamePenAlignError as exc:
+        raise _raise_gate(exc) from exc
+
+
+@router.get("/api/feed-drafts")
+def list_feed_drafts(
+    kettle_no: int | None = Query(default=None),
+    lot_id: int | None = Query(default=None),
+    state: str | None = Query(default=None),
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    return {"drafts": fs.list_feed_drafts(db, kettle_no=kettle_no, lot_id=lot_id, state=state)}
+
+
+@router.post("/api/feed-drafts/{draft_id}/promote")
+def promote_feed_draft(
+    draft_id: int,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    try:
+        return fs.promote_draft(db, draft_id, user)
+    except fs.DraftNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except fs.DraftAlreadyPromotedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except fs.ShiftStampError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (KettleAlignError, DualFeedRaceError, fs.FeedNotFoundError) as exc:
+        raise _raise_gate(exc) from exc
 
 
 class AlignBody(BaseModel):
     aligned: bool
+    pin_seated: bool | None = None
+    eccentricity_mm: float | None = Field(default=None, ge=0, le=20)
+    note: str = ""
 
 
 @router.post("/api/kettles/{kettle_no}/align")
@@ -137,13 +179,18 @@ def set_alignment(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    db.conn.execute(
-        "UPDATE kettle_units SET aligned=? WHERE kettle_no=?",
-        (1 if body.aligned else 0, kettle_no),
-    )
-    db.conn.commit()
-    row = fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,))
-    return {"kettle": kettle_dict(row)}
+    try:
+        return fs.record_alignment(
+            db,
+            kettle_no,
+            aligned=body.aligned,
+            pin_seated=body.pin_seated,
+            eccentricity_mm=body.eccentricity_mm,
+            note=body.note,
+            user=user,
+        )
+    except fs.FeedNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 class ValveBody(BaseModel):
@@ -162,7 +209,8 @@ def set_valve(
         (1 if body.ok else 0, kettle_no),
     )
     db.conn.commit()
-    return {"kettle": kettle_dict(fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,)))}
+    row = fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,))
+    return {"kettle": kettle_dict(row)}
 
 
 @router.post("/api/kettles/{kettle_no}/grind-timer")
@@ -199,4 +247,5 @@ def release_channel(
     field = "channel_a_open" if ch == "A" else "channel_b_open"
     db.conn.execute(f"UPDATE kettle_units SET {field}=1 WHERE kettle_no=?", (kettle_no,))
     db.conn.commit()
-    return {"kettle": kettle_dict(fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,)))}
+    row = fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,))
+    return {"kettle": kettle_dict(row)}

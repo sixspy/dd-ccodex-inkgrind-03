@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable
 
 _CONN_LOCK = threading.Lock()
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 DEFAULT_DB = os.environ.get(
     "INKGRIND_DB",
@@ -44,6 +44,7 @@ DDL_STATEMENTS: tuple[str, ...] = (
         password_hash TEXT NOT NULL,
         display_name TEXT NOT NULL,
         role TEXT NOT NULL DEFAULT 'operator',
+        shift TEXT NOT NULL DEFAULT 'night',
         created_at TEXT NOT NULL
     );
     """,
@@ -91,7 +92,10 @@ DDL_STATEMENTS: tuple[str, ...] = (
         channel_b_open INTEGER NOT NULL DEFAULT 1,
         solvent_valve_ok INTEGER NOT NULL DEFAULT 1,
         last_wash_hue TEXT,
-        wash_complete INTEGER NOT NULL DEFAULT 1
+        wash_complete INTEGER NOT NULL DEFAULT 1,
+        pin_seated INTEGER NOT NULL DEFAULT 0,
+        eccentricity_mm REAL,
+        latest_receipt_id INTEGER
     );
     """,
     """
@@ -104,6 +108,54 @@ DDL_STATEMENTS: tuple[str, ...] = (
         solvent_reduction_g REAL NOT NULL,
         recorded_at TEXT NOT NULL,
         same_pen_aligned INTEGER NOT NULL DEFAULT 0,
+        shift_stamp TEXT NOT NULL DEFAULT '夜班',
+        actor_user_id INTEGER,
+        actor_name TEXT,
+        alignment_receipt_id INTEGER,
+        draft_id INTEGER,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS alignment_receipts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_no TEXT NOT NULL UNIQUE,
+        kettle_no INTEGER NOT NULL,
+        aligned INTEGER NOT NULL DEFAULT 0,
+        pin_seated INTEGER NOT NULL DEFAULT 0,
+        eccentricity_mm REAL,
+        tolerance_mm REAL NOT NULL DEFAULT 0.5,
+        actor_user_id INTEGER,
+        actor_name TEXT,
+        shift_stamp TEXT NOT NULL DEFAULT '夜班',
+        note TEXT,
+        created_at TEXT NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS feed_drafts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        draft_no TEXT NOT NULL UNIQUE,
+        kettle_no INTEGER NOT NULL,
+        lot_id INTEGER NOT NULL,
+        channel TEXT NOT NULL,
+        wet_weight_g REAL NOT NULL,
+        solvent_reduction_g REAL NOT NULL DEFAULT 0,
+        same_pen_aligned INTEGER NOT NULL DEFAULT 1,
+        marked_unaligned INTEGER NOT NULL DEFAULT 1,
+        alignment_state TEXT NOT NULL DEFAULT '未对中',
+        eccentricity_mm REAL,
+        pin_seated INTEGER NOT NULL DEFAULT 0,
+        shift_stamp TEXT NOT NULL DEFAULT '夜班',
+        created_by_user_id INTEGER,
+        created_by_name TEXT,
+        note TEXT,
+        promoted_feed_id INTEGER,
+        promoted_at TEXT,
+        promoted_by_user_id INTEGER,
+        promoted_by_name TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
         FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
     );
     """,
@@ -194,7 +246,43 @@ DDL_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_feed_kettle ON feed_registrations(kettle_no);
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_feed_drafts_kettle ON feed_drafts(kettle_no);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_feed_drafts_lot ON feed_drafts(lot_id);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_alignment_receipts_kettle ON alignment_receipts(kettle_no);
+    """,
 )
+
+
+# 版本演进中为既有文件库补列（CREATE TABLE IF NOT EXISTS 不会改已存在的表）。
+_MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "users": (("shift", "TEXT NOT NULL DEFAULT 'night'"),),
+    "kettle_units": (
+        ("pin_seated", "INTEGER NOT NULL DEFAULT 0"),
+        ("eccentricity_mm", "REAL"),
+        ("latest_receipt_id", "INTEGER"),
+    ),
+    "feed_registrations": (
+        ("shift_stamp", "TEXT NOT NULL DEFAULT '夜班'"),
+        ("actor_user_id", "INTEGER"),
+        ("actor_name", "TEXT"),
+        ("alignment_receipt_id", "INTEGER"),
+        ("draft_id", "INTEGER"),
+    ),
+}
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    for table, columns in _MIGRATION_COLUMNS.items():
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, decl in columns:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    conn.commit()
 
 
 def connect(db_path: str | None = None) -> sqlite3.Connection:
@@ -210,6 +298,7 @@ def init_database(conn: sqlite3.Connection) -> None:
     with _CONN_LOCK:
         for stmt in DDL_STATEMENTS:
             conn.executescript(stmt)
+        migrate_schema(conn)
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta(key,value) VALUES(?,?)",
             ("version", str(_SCHEMA_VERSION)),
@@ -249,14 +338,15 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
     for user in payload.get("users", []):
         conn.execute(
             """
-            INSERT OR IGNORE INTO users(username,password_hash,display_name,role,created_at)
-            VALUES(?,?,?,?,?)
+            INSERT OR IGNORE INTO users(username,password_hash,display_name,role,shift,created_at)
+            VALUES(?,?,?,?,?,?)
             """,
             (
                 user["username"],
                 password_digest(user["password"]),
                 user.get("display_name", user["username"]),
                 user.get("role", "operator"),
+                user.get("shift", "night"),
                 now,
             ),
         )
@@ -265,8 +355,8 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
             """
             INSERT OR IGNORE INTO kettle_units(
                 kettle_no,label,aligned,occupied_lot_id,channel_a_open,channel_b_open,
-                solvent_valve_ok,last_wash_hue,wash_complete
-            ) VALUES(?,?,?,?,?,?,?,?,?)
+                solvent_valve_ok,last_wash_hue,wash_complete,pin_seated,eccentricity_mm
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 kettle["kettle_no"],
@@ -278,6 +368,8 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
                 1 if kettle.get("solvent_valve_ok", True) else 0,
                 kettle.get("last_wash_hue"),
                 1 if kettle.get("wash_complete", True) else 0,
+                1 if kettle.get("pin_seated", kettle.get("aligned", True)) else 0,
+                kettle.get("eccentricity_mm"),
             ),
         )
     for lot in payload.get("lots", []):
